@@ -25,10 +25,15 @@ jobs:
         run: |
           unzip -q DIGIFPV.zip
           chmod +x DIGIFPV/gradlew
-      - uses: android-actions/setup-android@v3
-      - name: Install Android SDK
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37'
+      - name: Verify Android SDK
         run: |
-          sdkmanager "platforms;android-37"
+          command -v sdkmanager
+          sdkmanager --list_installed
+          test -f "$ANDROID_HOME/platforms/android-37/android.jar"
       - name: Compile debug APK
         working-directory: DIGIFPV
         run: ./gradlew --no-daemon :app:assembleDebug --stacktrace
