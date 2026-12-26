@@ -1,0 +1,44 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'DIGIFPV.zip'
+      - '.github/workflows/android-apk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Extract Android project
+        run: |
+          unzip -q DIGIFPV.zip
+          chmod +x DIGIFPV/gradlew
+      - name: Install Android SDK
+        run: |
+          sdkmanager "platforms;android-37"
+      - name: Compile debug APK
+        working-directory: DIGIFPV
+        run: ./gradlew --no-daemon :app:assembleDebug --stacktrace
+      - name: Verify and stage APK
+        run: |
+          test -s DIGIFPV/app/build/outputs/apk/debug/app-debug.apk
+          mkdir -p dist
+          cp DIGIFPV/app/build/outputs/apk/debug/app-debug.apk dist/DIGI-FPV-v1.1-debug.apk
+          sha256sum dist/*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DIGI-FPV-Android-APK
+          path: dist/*.apk
+          if-no-files-found: error
