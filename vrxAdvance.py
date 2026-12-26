@@ -7,6 +7,7 @@ import time
 import struct
 import json
 import os
+import queue
 
 # =====================================================
 # NETWORK CONFIGURATION
@@ -24,6 +25,8 @@ ACK_MSG = b"DIGIFPV_ACK"
 HEARTBEAT_INTERVAL = 1.0
 FRAME_TIMEOUT = 0.15
 MAX_PENDING_FRAMES = 8
+CAMERA_DEBOUNCE = 0.6  # seconds after the last slider movement
+CAMERA_REPLY_TIMEOUT = 5.0
 
 # =====================================================
 # APPLICATION CONFIGURATION
@@ -31,6 +34,7 @@ MAX_PENDING_FRAMES = 8
 
 WINDOW = "DIGI-FPV"
 CONTROL = "DIGI-FPV Settings"
+CAMERA_CONTROL = "DIGI-FPV VTX Camera"
 
 SETTINGS_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -152,6 +156,7 @@ received_bytes = 0
 displayed_frames = 0
 
 connected = False
+connection_generation = 0
 
 # =====================================================
 # AUTOMATIC VTX DISCOVERY THREAD
@@ -159,7 +164,7 @@ connected = False
 
 def discovery_thread():
 
-    global connected
+    global connected, connection_generation
 
     last_ack = 0.0
 
@@ -186,6 +191,7 @@ def discovery_thread():
 
                 if not connected:
 
+                    connection_generation += 1
                     connected = True
 
                     print("VTX connected:", address[0])
@@ -425,6 +431,241 @@ for label, name, maximum in controls:
     )
 
 # =====================================================
+# LIVE VTX CAMERA CONTROL (separate from local enhancement)
+# =====================================================
+
+# Order matches the firmware's supported resolution names.
+CAMERA_MODES = (
+    ("QQVGA", "160x120"),
+    ("QVGA", "320x240"),
+    ("CIF", "400x296"),
+    ("HVGA", "480x320"),
+    ("VGA", "640x480"),
+    ("SVGA", "800x600"),
+    ("XGA", "1024x768"),
+    ("SXGA", "1280x1024"),
+    ("UXGA", "1600x1200"),
+)
+CAMERA_NAMES = tuple(mode[0] for mode in CAMERA_MODES)
+RESOLUTION_SLIDER = "Resolution (0-8)"
+QUALITY_SLIDER = "JPEG (0 best, 63 smallest)"
+
+camera_requests = queue.Queue()
+camera_results = queue.Queue()
+
+
+def parse_camera_pair(tokens):
+    if len(tokens) != 2 or tokens[0] not in CAMERA_NAMES:
+        return None
+    try:
+        quality = int(tokens[1])
+    except ValueError:
+        return None
+    if not 0 <= quality <= 63:
+        return None
+    return (CAMERA_NAMES.index(tokens[0]), quality)
+
+
+def camera_exchange(command):
+    """Return (confirmed settings, status, whether to requery after SET).
+
+    Each request has its own UDP socket, so a late camera reply normally
+    cannot be mistaken for a heartbeat ACK or the next camera transaction.
+    No automatic SET retransmission: a lost ACK may mean it applied.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((VTX_IP, DISCOVERY_PORT))
+            sock.send(command.encode("ascii"))
+            deadline = time.monotonic() + CAMERA_REPLY_TIMEOUT
+            while not stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, "No VTX control reply (check firmware/link)", True
+                sock.settimeout(min(0.2, remaining))
+                try:
+                    data = sock.recv(128)
+                except socket.timeout:
+                    continue
+                tokens = data.decode("ascii", errors="replace").split()
+                if tokens and tokens[0] == "DIGIFPV_OK":
+                    pair = parse_camera_pair(tokens[1:])
+                    if pair is not None:
+                        return pair, "Confirmed by VTX", False
+                    return None, "Invalid VTX settings reply", True
+                if len(tokens) >= 2 and tokens[0] == "DIGIFPV_ERR":
+                    reason = tokens[1]
+                    if reason == "APPLY_FAILED":
+                        pair = parse_camera_pair(tokens[2:])
+                        return pair, "Apply failed; VTX rolled back", pair is None
+                    return None, "VTX error: " + reason[:40], reason == "NOT_RECEIVER"
+                # Ignore unrelated replies until the deadline.
+    except OSError as error:
+        return None, "Control socket error: " + str(error)[:40], True
+    return None, "Control stopped", False
+
+
+def camera_worker_loop():
+    # Only this thread performs control socket I/O; never blocks OpenCV.
+    while not stop_event.is_set():
+        try:
+            request = camera_requests.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        result = camera_exchange(request[2])
+        camera_results.put((request, result))
+
+
+class CameraControls:
+    """All GUI operations and slider state stay on the main thread."""
+
+    def __init__(self):
+        self.link = (False, -1)
+        self.actual = None
+        self.shown = {"resolution": CAMERA_NAMES.index("VGA"), "quality": 5}
+        self.pending = {}
+        self.last_edit = 0.0
+        self.inflight = None
+        self.want_get = False
+        self.syncing = True
+        self.status = "Waiting for VTX discovery..."
+        self.last_panel = None
+
+        cv2.namedWindow(CAMERA_CONTROL, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(CAMERA_CONTROL, 760, 300)
+        cv2.createTrackbar(
+            RESOLUTION_SLIDER, CAMERA_CONTROL, self.shown["resolution"],
+            len(CAMERA_MODES) - 1, lambda value: self.edit("resolution", value)
+        )
+        cv2.createTrackbar(
+            QUALITY_SLIDER, CAMERA_CONTROL, self.shown["quality"],
+            63, lambda value: self.edit("quality", value)
+        )
+        self.syncing = False
+
+    def edit(self, field, value):
+        if self.syncing or value == self.shown[field]:
+            return
+        self.shown[field] = value
+        # Never replay offline settings or automatically override a VTX
+        # when a new connection is established.
+        if not self.link[0]:
+            return
+        self.pending[field] = value
+        self.last_edit = time.monotonic()
+
+    def sync_sliders(self, pair):
+        self.syncing = True
+        try:
+            for field, label, value in (
+                ("resolution", RESOLUTION_SLIDER, pair[0]),
+                ("quality", QUALITY_SLIDER, pair[1]),
+            ):
+                # Preserve edits made while the previous command was in flight.
+                if field not in self.pending:
+                    if self.shown[field] != value:
+                        self.shown[field] = value
+                        cv2.setTrackbarPos(label, CAMERA_CONTROL, value)
+        finally:
+            self.syncing = False
+
+    def request(self, kind, command):
+        # At most one transaction in flight. The link tag rejects old
+        # replies if discovery reconnects while a transaction is pending.
+        self.inflight = (self.link, kind, command)
+        camera_requests.put(self.inflight)
+        self.status = "Reading camera..." if kind == "GET" else "Applying camera settings..."
+        print("VTX control:", command)
+
+    def refresh(self):
+        if self.link[0]:
+            self.want_get = True
+
+    def tick(self):
+        link = (connected, connection_generation)
+        if link != self.link:
+            self.link = link
+            self.actual = None
+            self.pending.clear()
+            self.want_get = link[0]
+            self.status = "Waiting to read VTX..." if link[0] else "Waiting for VTX discovery..."
+
+        while True:
+            try:
+                request, result = camera_results.get_nowait()
+            except queue.Empty:
+                break
+            if request != self.inflight:
+                continue
+            self.inflight = None
+            if request[0] != self.link or not self.link[0]:
+                continue
+            pair, self.status, recheck = result
+            self.actual = pair
+            if pair is not None:
+                self.sync_sliders(pair)
+            print("VTX control:", self.status,
+                  "" if pair is None else f"{CAMERA_NAMES[pair[0]]} JPEG {pair[1]}")
+            # Verify actual state after an ambiguous SET result. Do not
+            # resend the write, and do not loop on unsupported firmware.
+            if request[1] == "SET" and recheck:
+                self.want_get = True
+
+        if self.link[0] and self.inflight is None:
+            if self.want_get:
+                self.want_get = False
+                self.request("GET", "DIGIFPV_GET")
+            elif self.pending and time.monotonic() - self.last_edit >= CAMERA_DEBOUNCE:
+                # Only send changed fields; KEEP protects the other field
+                # even when GET failed and actual settings are unknown.
+                changes = self.pending.copy()
+                self.pending.clear()
+                if self.actual is not None:
+                    for field, value in zip(("resolution", "quality"), self.actual):
+                        if changes.get(field) == value:
+                            changes.pop(field, None)
+                if changes:
+                    resolution = CAMERA_NAMES[changes["resolution"]] if "resolution" in changes else "KEEP"
+                    quality = changes.get("quality", "KEEP")
+                    self.request("SET", f"DIGIFPV_SET {resolution} {quality}")
+                elif self.actual is not None:
+                    self.status = "Confirmed by VTX"
+
+        self.draw_panel()
+
+    def draw_panel(self):
+        name, dimensions = CAMERA_MODES[self.shown["resolution"]]
+        requested = f"Selected: {name} ({dimensions}) | JPEG {self.shown['quality']}"
+        if self.actual is None:
+            actual = "VTX confirmed: unknown"
+        else:
+            index, quality = self.actual
+            mode, size = CAMERA_MODES[index]
+            actual = f"VTX confirmed: {mode} ({size}) | JPEG {quality}"
+        status = self.status
+        if self.pending and self.link[0]:
+            status += " | Edit pending"
+        lines = (
+            requested, actual, status,
+            "0 = highest quality / largest JPEG; 63 = lowest",
+            "0 QQVGA | 1 QVGA | 2 CIF | 3 HVGA | 4 VGA",
+            "5 SVGA | 6 XGA | 7 SXGA | 8 UXGA",
+            "G: read VTX settings | Changes may briefly interrupt video",
+        )
+        if lines == self.last_panel:
+            return
+        self.last_panel = lines
+        panel = np.full((212, 760, 3), 28, dtype=np.uint8)
+        for i, line in enumerate(lines):
+            color = (80, 225, 120) if i == 1 and self.actual is not None else (225, 225, 225)
+            cv2.putText(panel, line, (12, 24 + 28 * i),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.53, color, 1, cv2.LINE_AA)
+        cv2.imshow(CAMERA_CONTROL, panel)
+
+
+camera_controls = CameraControls()
+
+# =====================================================
 # FAST IMAGE ENHANCEMENT
 # =====================================================
 
@@ -611,8 +852,14 @@ discovery_worker = threading.Thread(
     daemon=True
 )
 
+camera_worker = threading.Thread(
+    target=camera_worker_loop,
+    daemon=True
+)
+
 rx_worker.start()
 discovery_worker.start()
+camera_worker.start()
 
 print("============================")
 print("DIGI-FPV VIDEO RECEIVER")
@@ -626,7 +873,9 @@ print("F = Toggle fullscreen")
 print("H = Toggle FPS")
 print("E = Toggle enhancement")
 print("S = Save settings")
-print("R = Reset settings")
+print("R = Reset local picture settings")
+print("G = Read VTX camera settings")
+print("Use the VTX Camera window to change resolution and JPEG quality.")
 print("============================")
 
 # =====================================================
@@ -835,6 +1084,8 @@ try:
         # KEYBOARD CONTROLS
         # ---------------------------------------------
 
+        camera_controls.tick()
+
         if hasattr(cv2, "pollKey"):
 
             key = cv2.pollKey() & 0xFF
@@ -875,6 +1126,10 @@ try:
                 1 - settings["enhancement"]
             )
 
+        elif key == ord("g"):
+
+            camera_controls.refresh()
+
         elif key == ord("s"):
 
             save_settings()
@@ -909,6 +1164,7 @@ finally:
 
     rx_worker.join(timeout=1.0)
     discovery_worker.join(timeout=1.0)
+    camera_worker.join(timeout=1.0)
 
     cv2.destroyAllWindows()
 
