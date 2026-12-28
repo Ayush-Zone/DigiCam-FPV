@@ -8,7 +8,7 @@
 // WIFI ACCESS POINT CONFIGURATION
 // =====================================================
 
-const char* ssid = "DIGI-FPV VTX";
+const char* ssid = "DigiCam-FPV VTX";
 const char* password = "12345678";
 
 // =====================================================
@@ -35,7 +35,7 @@ const char* DISCOVERY_MSG = "DIGIFPV_DISCOVER";
 const char* ACK_MSG = "DIGIFPV_ACK";
 
 // Runtime camera settings (RAM only; defaults restored on reboot).
-framesize_t currentFrameSize = FRAMESIZE_VGA;
+framesize_t currentFrameSize = FRAMESIZE_CIF;
 int currentQuality = 5;  // OV2640: 0 = highest quality, 63 = lowest
 bool cameraReady = false;
 
@@ -406,7 +406,7 @@ void setup() {
 
   Serial.println();
   Serial.println("=========================");
-  Serial.println("DIGI-FPV ESP32 VTX");
+  Serial.println("DigiCam-FPV ESP32 VTX");
   Serial.println("=========================");
 
   WiFi.mode(WIFI_AP);
