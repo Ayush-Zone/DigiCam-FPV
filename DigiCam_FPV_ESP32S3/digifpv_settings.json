@@ -1,0 +1,13 @@
+{
+  "enhancement": 1,
+  "gamma": 180,
+  "brightness": 100,
+  "contrast": 110,
+  "gain": 120,
+  "saturation": 100,
+  "sharpen": 0,
+  "denoise": 0,
+  "auto_light": 0,
+  "show_fps": 1,
+  "stretch": 0
+}
